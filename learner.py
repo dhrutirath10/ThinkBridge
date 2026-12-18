@@ -1,9 +1,13 @@
 
 import streamlit as st
 import json
+import pandas as pd
+import plotly.express as px
 
 from database import (
-    get_challenges,
+    join_challenge,
+    get_learner_challenges,
+    get_latest_submission,
     save_initial_submission,
     save_revised_submission
 )
@@ -13,45 +17,61 @@ from ai_engine import evaluate_answer
 
 def learner_dashboard():
 
+    user = st.session_state["user"]
+
+    learner_id = user["id"]
+    learner_name = user["username"]
+
     st.header("Learner Workspace")
+    st.caption(f"Welcome, {learner_name}")
 
-    st.caption(
-        "Explore challenges, question your assumptions "
-        "and strengthen your reasoning."
-    )
+    with st.expander(
+        "Join a new challenge",
+        expanded=True
+    ):
 
-    learner_name = st.session_state["user"]["username"]
-    st.caption(f"Learning as {learner_name}")
+        with st.form("join_form"):
 
-    challenges = get_challenges()
+            invite_code = st.text_input(
+                "Invitation Code",
+                placeholder="TB-XXXXXXXXXXXX"
+            )
+
+            if st.form_submit_button("Join Challenge"):
+
+                success, message = join_challenge(
+                    learner_id,
+                    invite_code
+                )
+
+                if success:
+                    st.session_state["joined"] = message
+                    st.rerun()
+
+                else:
+                    st.error(message)
+
+    if "joined" in st.session_state:
+        st.success(st.session_state.pop("joined"))
+
+    challenges = get_learner_challenges(learner_id)
 
     if not challenges:
-        st.info("No challenges are available yet.")
+        st.info(
+            "Enter an invitation code to begin."
+        )
         return
 
     challenge = st.selectbox(
-        "Choose a Challenge",
+        "Your Challenges",
         challenges,
         format_func=lambda x: x["title"]
     )
 
-    cycle_key = f"{learner_name.strip()}_{challenge['id']}"
-
-    if st.session_state.get("cycle_key") != cycle_key:
-        st.session_state["cycle_key"] = cycle_key
-
-        for key in [
-            "feedback",
-            "submission_id",
-            "initial_score",
-            "final_result"
-        ]:
-            st.session_state.pop(key, None)
+    challenge_id = challenge["id"]
 
     st.divider()
-
     st.subheader(challenge["title"])
-
     st.write(challenge["description"])
 
     st.info(
@@ -62,183 +82,223 @@ def learner_dashboard():
         f"Evaluation Criteria: {challenge['criteria']}"
     )
 
-    st.subheader("1. Your Initial Response")
-
-    initial_answer = st.text_area(
-        "How would you approach this problem?",
-        height=180,
-        key=f"initial_{cycle_key}",
-        disabled="feedback" in st.session_state
+    submission = get_latest_submission(
+        learner_id,
+        challenge_id
     )
 
-    if st.button(
-        "Get AI Coaching",
-        type="primary",
-        disabled="feedback" in st.session_state
-    ):
+    if submission is None:
 
-        if not learner_name.strip():
-            st.warning("Please enter your name.")
+        st.subheader("1. Your Initial Response")
 
-        elif len(initial_answer.strip()) < 20:
-            st.warning(
-                "Please provide a more detailed response."
+        with st.form(f"initial_form_{challenge_id}"):
+
+            answer = st.text_area(
+                "How would you approach this problem?",
+                height=180
             )
 
-        else:
-            with st.spinner("Analysing your reasoning..."):
+            if st.form_submit_button(
+                "Get AI Coaching",
+                type="primary"
+            ):
 
-                try:
-                    feedback = evaluate_answer(
-                        challenge,
-                        initial_answer
+                if len(answer.strip()) < 20:
+                    st.warning(
+                        "Provide a more detailed response."
                     )
 
-                    submission_id = save_initial_submission(
-                        challenge["id"],
-                        learner_name.strip(),
-                        initial_answer,
-                        json.dumps(feedback),
-                        feedback["overall_score"]
+                else:
+                    with st.spinner(
+                        "Analysing your reasoning..."
+                    ):
+
+                        try:
+                            feedback = evaluate_answer(
+                                challenge,
+                                answer
+                            )
+
+                            save_initial_submission(
+                                challenge_id,
+                                learner_name,
+                                answer,
+                                json.dumps(feedback),
+                                feedback["overall_score"],
+                                learner_id
+                            )
+
+                            st.rerun()
+
+                        except Exception:
+                            st.error(
+                                "Evaluation failed. "
+                                "Please try again."
+                            )
+
+        return
+
+    feedback = json.loads(
+        submission["ai_feedback"]
+    )
+
+    st.subheader("1. Your Initial Response")
+    st.write(submission["initial_answer"])
+
+    st.divider()
+    st.subheader("2. AI Coaching Feedback")
+
+    st.metric(
+        "Initial Reasoning Score",
+        f"{feedback['overall_score']}/100"
+    )
+
+    st.markdown("**What you did well**")
+
+    for strength in feedback["strengths"]:
+        st.success(strength)
+
+    st.markdown("**Areas to explore**")
+
+    for item in feedback["improvements"]:
+        st.info(item)
+
+    st.markdown("**Guiding questions**")
+
+    for i, question in enumerate(
+        feedback["questions"], 1
+    ):
+        st.write(f"{i}. {question}")
+
+    st.divider()
+    st.subheader("3. Refine Your Thinking")
+
+    if submission["revised_answer"] is None:
+
+        with st.form(f"revise_form_{challenge_id}"):
+
+            revised = st.text_area(
+                "Rewrite your response",
+                height=200
+            )
+
+            if st.form_submit_button(
+                "Submit Revised Answer",
+                type="primary"
+            ):
+
+                if len(revised.strip()) < 20:
+                    st.warning(
+                        "Provide a detailed response."
                     )
 
-                    st.session_state["feedback"] = feedback
-
-                    st.session_state["submission_id"] = (
-                        submission_id
-                    )
-
-                    st.session_state["initial_score"] = (
-                        feedback["overall_score"]
-                    )
-
-                    st.rerun()
-
-                except Exception as e:
-                    st.error(f"AI evaluation failed: {type(e).__name__}")
-                    st.exception(e)
-                    
-
-    if "feedback" in st.session_state:
-
-        feedback = st.session_state["feedback"]
-
-        st.divider()
-
-        st.subheader("2. AI Coaching Feedback")
-
-        st.metric(
-            "Initial Reasoning Score",
-            f"{feedback['overall_score']}/100"
-        )
-
-        st.markdown("### What you did well")
-
-        for strength in feedback["strengths"]:
-            st.success(strength)
-
-        st.markdown("### Areas to explore")
-
-        for improvement in feedback["improvements"]:
-            st.info(improvement)
-
-        st.markdown("### Think a little deeper")
-
-        for i, question in enumerate(
-            feedback["questions"], 1
-        ):
-            st.write(f"{i}. {question}")
-
-        st.divider()
-
-        st.subheader("3. Refine Your Thinking")
-
-        revised_answer = st.text_area(
-            "Rewrite your answer using your reflections.",
-            height=200,
-            key=f"revised_{cycle_key}",
-            disabled="final_result" in st.session_state
-        )
-
-        if st.button(
-            "Submit Revised Answer",
-            type="primary",
-            disabled="final_result" in st.session_state
-        ):
-
-            if len(revised_answer.strip()) < 20:
-                st.warning(
-                    "Please provide a detailed revised answer."
-                )
-
-            elif revised_answer.strip() == initial_answer.strip():
-                st.warning(
-                    "Try reflecting on the feedback "
-                    "before submitting again."
-                )
-
-            else:
-                with st.spinner(
-                    "Evaluating your revised reasoning..."
+                elif revised.strip() == (
+                    submission["initial_answer"].strip()
                 ):
+                    st.warning(
+                        "Reflect on the feedback first."
+                    )
 
-                    try:
-                        result = evaluate_answer(
-                            challenge,
-                            revised_answer,
-                            guide=False
-                        )
+                else:
+                    with st.spinner(
+                        "Evaluating your progress..."
+                    ):
 
-                        save_revised_submission(
-                            st.session_state["submission_id"],
-                            revised_answer,
-                            result["overall_score"]
-                        )
+                        try:
+                            result = evaluate_answer(
+                                challenge,
+                                revised,
+                                guide=False
+                            )
 
-                        st.session_state["final_result"] = result
+                            save_revised_submission(
+                                submission["id"],
+                                revised,
+                                result["overall_score"],
+                                learner_id,
+                                json.dumps(result)
+                            )
 
-                        st.rerun()
+                            st.rerun()
 
-                    except Exception:
-                        st.error(
-                            "Evaluation failed. Please try again."
-                        )
+                        except Exception as e:
+                            st.error(f"Evaluation failed: {type(e).__name__}")
+                            st.exception(e)
 
-    if "final_result" in st.session_state:
+        return
 
-        result = st.session_state["final_result"]
+    st.write(submission["revised_answer"])
 
-        initial = st.session_state["initial_score"]
-        revised = result["overall_score"]
+    initial_score = submission["initial_score"]
+    revised_score = submission["revised_score"]
 
-        improvement = round(revised - initial, 1)
+    st.divider()
+    st.subheader("4. Your Progress")
 
-        st.divider()
+    a, b, c = st.columns(3)
 
-        st.subheader("4. Your Progress")
+    a.metric("Initial Score", initial_score)
+    b.metric("Revised Score", revised_score)
 
-        col1, col2, col3 = st.columns(3)
+    c.metric(
+        "Score Change",
+        f"{revised_score - initial_score:+.1f}"
+    )
 
-        col1.metric("Initial Score", initial)
+    if submission["revised_feedback"]:
 
-        col2.metric("Revised Score", revised)
-
-        col3.metric(
-            "Score Change",
-            f"{improvement:+.1f} points"
+        final = json.loads(
+            submission["revised_feedback"]
         )
 
-        st.markdown("### Final Feedback")
+        records = []
 
-        for strength in result["strengths"]:
+        for skill, score in feedback["scores"].items():
+
+            records.extend([
+                {
+                    "Skill": skill,
+                    "Stage": "Initial",
+                    "Score": score
+                },
+                {
+                    "Skill": skill,
+                    "Stage": "Revised",
+                    "Score": final["scores"][skill]
+                }
+            ])
+
+        fig = px.bar(
+            pd.DataFrame(records),
+            x="Skill",
+            y="Score",
+            color="Stage",
+            barmode="group",
+            range_y=[0, 10],
+            color_discrete_map={
+                "Initial": "#94A3B8",
+                "Revised": "#0D9488"
+            },
+            title="Your Reasoning Skill Breakdown"
+        )
+
+        st.plotly_chart(
+            fig,
+            use_container_width=True
+        )
+
+        st.markdown("**Final Feedback**")
+
+        for strength in final["strengths"]:
             st.success(strength)
 
-        for item in result["improvements"]:
+        for item in final["improvements"]:
             st.info(item)
 
-        st.caption(
-            "AI-generated scores are indicative, "
-            "not a definitive measure of ability."
-        )
+    st.success("Coaching cycle completed!")
 
-        st.success("Coaching cycle completed!")
+    st.caption(
+        "Score changes reflect AI evaluation of "
+        "these responses, not proven long-term "
+        "improvement in thinking ability."
+    )
